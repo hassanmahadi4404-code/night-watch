@@ -78,6 +78,14 @@ Rule text is compiled by **two methods working together: a deterministic parser 
   duplicates, in-memory ledger with holds and freezes, and all table features computed from the night's
   history. Standard library only, no database.
 
+### AI assistance
+
+An AI coding assistant (Claude Code) was used to help write and test the code and to run commands
+(tests, git). The engineering decisions above were directed and approved by the author.
+
+To understand the problem statement, the author read the PDFs in Bangla, using ChatGPT in the Chrome
+browser to translate them.
+
 ## Test
 
 ```bash
