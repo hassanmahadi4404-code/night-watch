@@ -37,7 +37,7 @@ the LLM rule compiler. Without it the built-in parser is used.
   is slow, unavailable or fails that check, a deterministic parser built on the published wording
   conventions is used instead. Compiled rules are cached by text.
 
-## Engineering decision from the author
+## Key engineering decision from the author
 
 Rule text is compiled by **two methods working together: a deterministic parser and the Gemini LLM**.
 
