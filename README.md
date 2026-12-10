@@ -44,6 +44,8 @@ python3 server.py &
 python3 replay.py ../Night_Watch_Night_0.json      # replays the practice night, compares every field
 python3 tests/test_mechanics.py                     # validation, ordering, gaps, duplicates, ledger, rush
 python3 tests/test_compilers.py --llm               # 31 rule texts -> compiled rules, both compilers
+python3 tests/eval_unseen.py --llm                  # 24 unseen rule texts: parser vs raw LLM vs full pipeline
+python3 tests/eval_unseen.py --traps --llm          # 16 trap texts (off-convention wording, almost-in-table features)
 python3 tests/test_engine.py                        # hand-computed features, window edges, operator typing
 python3 tests/test_hard.py http://127.0.0.1:8080 8  # hard pipeline night, 8 isolated nights at once
 ```

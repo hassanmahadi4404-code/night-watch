@@ -242,6 +242,9 @@ def group(kind, parts, Q):
     return {kind: out}
 
 
+GROUP_INTRO = re.compile(r"\b(?:all|any(?: one)?|at least one|each|every one) of (?:these|the following)\b[^:;,]{0,30}:(?!\s*(?:§q|⟦l))")
+
+
 def parse(s, Q):
     s = clean(s)
     if not s:
@@ -274,6 +277,8 @@ def parse(s, Q):
             if merged and re.match(r"^(?:not counting|counting|including|excluding|with this|this one|this event|"
                                    r"the current|is\b|are\b|was\b|were\b|equals?\b|comes? to|reaches|totals?\b)", p):
                 merged[-1] += " " + p
+            elif merged and GROUP_INTRO.search(merged[-1]):
+                merged[-1] += "; " + p
             elif merged and re.match(r"^(either|both)\b", merged[-1]) and not re.search(
                     r"\s(or|and)\s", merged[-1]):
                 merged[-1] += (" or " if merged[-1].startswith("either") else " and ") + p
@@ -352,6 +357,8 @@ def fact_of(t, win, inc):
     k = set("".join(re.findall(r"⟦k:(\w+)⟧", t)))
     has = lambda p: re.search(p, t) is not None
     four = k >= set("tmcb") or has(r"outgoing")
+    if has(r"\brisk\b|\bscore\b|\brating\b|\breputation\b|\btrust\b"):
+        return None
     failed = has(r"fail|unsuccessful")
     login = has(r"log(?:ged|s|ging)?[ -]?in|login|sign[- ]?in")
 
@@ -514,10 +521,10 @@ def leaf_parse(t, Q):
     elif (m := re.search(rf"(-?\d+){U}_or_(?:less|fewer|lower|earlier)", t)) or \
             (m := re.search(r"(?:no more than|not more than|at most|a maximum of)\s+(-?\d+)", t)):
         op, val = "lte", int(m.group(1))
-    elif (m := re.search(r"(?:more|greater|higher|larger|bigger|longer) than\s+(-?\d+)|exceeds\s+(-?\d+)", t)):
+    elif (m := re.search(r"(?:more|greater|higher|larger|bigger|longer) than\s+(-?\d+)|(?:exceeds|\bover|\babove)\s+(-?\d+)", t)):
         op, val = "gt", int(m.group(1) or m.group(2))
-    elif (m := re.search(r"(?:less|fewer|lower|smaller|shorter) than\s+(-?\d+)", t)):
-        op, val = "lt", int(m.group(1))
+    elif (m := re.search(r"(?:less|fewer|lower|smaller|shorter) than\s+(-?\d+)|\b(?:under|below)\s+(-?\d+)", t)):
+        op, val = "lt", int(m.group(1) or m.group(2))
     elif re.search(r"_or_(?:more|less|fewer)", t) and len(re.findall(r"(?<![\w§])-?\d+\b", t)) == 1:
         op = "gte" if "_or_more" in t else "lte"
         val = int(re.search(r"(?<![\w§])-?\d+\b", t).group(0))
@@ -797,6 +804,87 @@ def _leaves(c):
     return out
 
 
+def _counting(low):
+    no = bool(re.search(r"not counting|not including|excluding|without counting|does not count|doesn't count", low))
+    yes = bool(re.search(r"(?<!not )(?:counting|including) this|this (?:one|event|payment|transfer),? (?:included|too|as well|also)|"
+                         r"with this (?:one|event) included|this one also counts", low))
+    return no, yes
+
+
+def guard(text, c):
+    """A feature must fit the text in every detail; one that does not is undefined (missing), never a near match."""
+    low = QRE.sub(" ", text.replace("\u2019", "'")).lower()
+    nums = {int(x) for x in re.findall(r"\d+", low)}
+    if re.search(r"\b(?:an|the|one|last|past) hour\b", low):
+        nums.add(60)
+    feats = []
+
+    def walk(x):
+        if "fact" in x:
+            if x["fact"] in F:
+                feats.append(x)
+        for k in ("all", "any"):
+            for y in x.get(k, []):
+                walk(y)
+        if "not" in x:
+            walk(x["not"])
+
+    def kill(x, why):
+        log(f"guard: {x['fact']} does not fit the text ({why}); treated as undefined")
+        x["fact"] = "unknown.not_" + x["fact"][2:]
+
+    walk(c)
+    for x in feats:
+        w = F[x["fact"]][3]
+        if w and w not in nums:
+            kill(x, f"its window is {w} minutes")
+    feats = [x for x in feats if x["fact"] in F]
+    if len(feats) != 1:  # with several features the phrases cannot be told apart safely
+        return c
+    x = feats[0]
+    kind, types, key, win, inc, filt, field = F[x["fact"]]
+    no, yes = _counting(low)
+    sc, sa = "same customer" in low, "same account" in low
+    m = re.search(r"(?:payments|transfers|cash-?outs)\s+of\s+(?:at least\s+|at most\s+|no more than\s+|more than\s+|"
+                  r"less than\s+|up to\s+)?(\d+)\s+taka", low)
+    if win and no != yes and inc != yes:
+        kill(x, "whether the current event counts")
+    elif (key == "account" and sc and not sa) or (key == "customer" and sa and "customer" not in low):
+        kill(x, "whose history it reads")
+    elif m and not ((filt == "big" and int(m.group(1)) == 10000) or (filt == "small" and int(m.group(1)) == 100)):
+        kill(x, "the amount limit of the counted events")
+    return c
+
+
+def fill_unknown(c, hc):
+    """The LLM sometimes answers "undefined" for a phrase that IS in the table. Where the built-in parser found a
+    table feature for the very same test (same operator and value) and that feature passed the guard, use it."""
+    mine = [json.loads(x) for x in _leaves(c) - _leaves(hc)]
+    theirs = [json.loads(x) for x in _leaves(hc) - _leaves(c)]
+    if not mine or len(mine) != len(theirs) or not all(x["fact"].startswith("unknown.") for x in mine):
+        return
+    sig = lambda x: json.dumps([x["op"], x.get("value")], ensure_ascii=False)
+    found = {}
+    for x in theirs:
+        if x["fact"] not in F or sig(x) in found:
+            return
+        found[sig(x)] = x["fact"]
+    if {sig(x) for x in mine} != set(found) or len({sig(x) for x in mine}) != len(mine):
+        return
+
+    def walk(x):
+        if "fact" in x:
+            if x["fact"].startswith("unknown."):
+                log(f"LLM said {x['fact']}; the table feature {found[sig(x)]} fits the text (used)")
+                x["fact"] = found[sig(x)]
+        for k in ("all", "any"):
+            for y in x.get(k, []):
+                walk(y)
+        if "not" in x:
+            walk(x["not"])
+    walk(c)
+
+
 def finish(text, raw, h):
     """Turn one raw LLM object into a checked rule; fall back to the heuristic result h."""
     res = {"when": norm_cond(raw["when"]), "then": dict(raw.get("then") or {}), "stop": bool(raw.get("stop"))}
@@ -809,13 +897,16 @@ def finish(text, raw, h):
         t["reason"] = t.get("reason") if t.get("reason") in [b for _, b in REASONS] else "NONE"
         t["freeze"] = bool(t.get("freeze")) and t["decision"] == "DECLINE"
     fix_inc(text, res["when"])
+    guard(text, res["when"])
     bad = window_clash(raw.get("windows"), res["when"])
     if bad:
         log("LLM window mismatch (text says", bad[1], "minutes):", bad[0])
         if h is not None:
             return h
     if h is not None and sane(text, h["when"]):
-        said = len(re.findall(r"not the case", text.lower()))
+        fill_unknown(res["when"], h["when"])
+        said = len(re.findall(r"not the case|\bneither\b|\bunless\b|none of (?:these|the following) (?:is|are|holds?)\b",
+                              text.lower()))
         if _nots(res["when"]) != said and _nots(h["when"]) == said:
             log("LLM negation count differs from the text (parser result used)")
             return h
@@ -933,3 +1024,12 @@ if __name__ == "__main__":
                 print(json.dumps(heuristic(line.strip()), ensure_ascii=False))
             except Exception as ex:
                 print("FAIL", repr(ex))
+
+
+_heuristic = heuristic
+
+
+def heuristic(text):
+    r = _heuristic(text)
+    guard(text, r["when"])
+    return r
