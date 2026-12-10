@@ -107,7 +107,7 @@ CASES = [
       ("R-2", 2, f"If the amount is 2000 Taka or more, decline it as mule activity {KEEP}"),
       ("R-10", 2, f"If the amount is 1000 Taka or more, hold it for the analysts as card testing {KEEP}")],
       ev=[tr(0, 1500), tr(1, 2500), tr(2, 100)],
-      exp={2: X("HOLD", ["CARD_TESTING"], ["R-10"], 98500), 3: X("DECLINE", ["CARD_TESTING", "MULE_ACTIVITY", "ACCOUNT_TAKEOVER"], ["R-10", "R-2", "R-3"], 98500, freeze=True),
+      exp={2: X("HOLD", ["CARD_TESTING"], ["R-10"], 98500), 3: X("DECLINE", ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"], ["R-10", "R-2", "R-3"], 98500, freeze=True),
            4: X("DECLINE", ["ACCOUNT_FROZEN"], [], 98500)}),
  dict(lv="hard", name="H2 sum that counts the current event, exact edge", rules=[("R-1", 1, f"If the total amount of {OUT4} from the same account in the 30 minutes before this one, counting this one too, is 50000 Taka or more, hold it for the analysts as mule activity {KEEP}")],
       ev=[tr(0, 20000), cash(10, 10000), tr(30, 20000), tr(31, 19999)],
@@ -194,7 +194,9 @@ def run(c, n):
             g = len(b.get("actions", [])) if k == "n_actions" else b.get(k, {} if k == "facts" else None)
             if g != v: fails.append(f"seq {seq} {k}: got {g!r}, expected {v!r}")
     first = min(c["exp"])
-    if post(evs[first]) != got[first]: fails.append(f"duplicate of seq {first} answered differently")
+    if post({**evs[first], "received_at": ts(399)}) != got[first]: fails.append(f"duplicate of seq {first} (other received_at) answered differently")
+    st, b = post({**evs[first], "ts": ts(398)})
+    if (st, b.get("error")) != (409, "PAYLOAD_MISMATCH"): fails.append(f"same seq {first} with another payload: {st} {b}")
     return fails
 
 tot = {}

@@ -40,7 +40,7 @@ def night(sid, fails):
          "gap_timeout_ms": 1500, "rules": RULES1, "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 100000},
          {"account_id": "A-2", "customer_id": "C-2", "balance": 0}]})), decision="ACK")
     first2 = post(tr(2, 25000, "X-1"))
-    want("multi-match, tie by id, stop, no freeze", first2, decision="DECLINE", reason_codes=["MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM"],
+    want("multi-match, tie by id, stop, no freeze", first2, decision="DECLINE", reason_codes=["SOCIAL_ENGINEERING_SCAM"],
          matched_rules=["R-a", "R-b", "R-c"], actions=[], balance_after=100000, facts=NF)
     want("hold internal", post(tr(3, 5000, "A-2", rail="INTERNAL")), decision="HOLD", reason_codes=["MULE_ACTIVITY"],
          matched_rules=["R-a", "R-b"], balance_after=95000, facts=NF)

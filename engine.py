@@ -358,10 +358,10 @@ class Session:
         facts = {n: self.fact(n, ev, bal, cache) for n in self.fact_names}
         if matched:
             decision = max((m["then"]["decision"] for m in matched), key=lambda d: SEV[d])
-            reasons = []
+            reasons = []  # organisers' clarification: only the rules whose decision is the winning one
             for m in matched:
                 rc = m["then"].get("reason", "NONE")
-                if rc != "NONE" and rc not in reasons:
+                if m["then"]["decision"] == decision and rc not in reasons:
                     reasons.append(rc)
             reasons = reasons or ["NONE"]
         else:

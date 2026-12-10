@@ -389,8 +389,8 @@ def fact_of(t, win, inc):
             noun = m.group(1)
             if "agent" in noun:
                 return chk("f.agents_90m")
-            if "device" in noun:
-                return chk("f.devices_60m")
+            if "device" in noun:  # the table counts devices of LOGINS only
+                return chk("f.devices_60m") if login and not (k & set("tmcb")) else "unknown.devices"
             if re.match(r"customer|people|person|user", noun):
                 return chk("f.dev_people_60m")
             return chk({30: "f.cp_senders_30m", 15: "f.senders_15m"}.get(
@@ -537,12 +537,18 @@ def leaf_parse(t, Q):
             op, val = "eq", hits[0]
     if op is None and fact in BOOL_FACTS:
         op, val = "eq", not re.search(r"\bfalse\b|\bfailed\b", t)
-    if fact == "txn.geo_is_home" and isinstance(val, str):
+    if fact == "txn.geo_is_home" and isinstance(val, str) and "whether" not in t:
         fact = "event.customer.home_geo"
     if op is None:
         raise Fail("no operator: " + t.strip()[:60])
     if fact is None:
         fact = "unknown.undefined"
+    if fact in F:
+        why = misfit(t, fact)
+        if why == "whether the current event counts" and fact in PAIRS:
+            fact = PAIRS[fact]
+        elif why:
+            fact = "unknown.not_" + fact[2:]
     leaf = {"fact": fact, "op": op}
     if op != "is_missing":
         leaf["value"] = val
@@ -811,12 +817,27 @@ def _counting(low):
     return no, yes
 
 
+WORDNUM = {"five": 5, "ten": 10, "fifteen": 15, "twenty": 20, "twenty-five": 25, "twenty five": 25, "thirty": 30,
+           "forty-five": 45, "forty five": 45, "sixty": 60, "ninety": 90}
+
+
 def guard(text, c):
     """A feature must fit the text in every detail; one that does not is undefined (missing), never a near match."""
     low = QRE.sub(" ", text.replace("\u2019", "'")).lower()
     nums = {int(x) for x in re.findall(r"\d+", low)}
     if re.search(r"\b(?:an|the|one|last|past) hour\b", low):
         nums.add(60)
+    if re.search(r"\bhalf an hour\b|\bhalf-hour\b", low):
+        nums.add(30)
+    if re.search(r"\bquarter of an hour\b", low):
+        nums.add(15)
+    if re.search(r"\b(?:two|2) hours\b", low):
+        nums.add(120)
+    if re.search(r"\bhour and a half\b", low):
+        nums.add(90)
+    for w, n in WORDNUM.items():
+        if re.search(rf"\b{w}\b", low):
+            nums.add(n)
     feats = []
 
     def walk(x):
@@ -839,46 +860,73 @@ def guard(text, c):
         if w and w not in nums:
             kill(x, f"its window is {w} minutes")
     feats = [x for x in feats if x["fact"] in F]
-    if len(feats) != 1:  # with several features the phrases cannot be told apart safely
+    others = []
+
+    def count(x):
+        if "fact" in x and x["fact"].startswith("unknown."):
+            others.append(x)
+        for k in ("all", "any"):
+            for y in x.get(k, []):
+                count(y)
+        if "not" in x:
+            count(x["not"])
+    count(c)
+    if len(feats) != 1 or others:  # with several feature phrases the whole text cannot be attributed to one
         return c
     x = feats[0]
-    kind, types, key, win, inc, filt, field = F[x["fact"]]
-    no, yes = _counting(low)
-    sc, sa = "same customer" in low, "same account" in low
-    m = re.search(r"(?:payments|transfers|cash-?outs)\s+of\s+(?:at least\s+|at most\s+|no more than\s+|more than\s+|"
-                  r"less than\s+|up to\s+)?(\d+)\s+taka", low)
-    if win and no != yes and inc != yes:
-        kill(x, "whether the current event counts")
-    elif (key == "account" and sc and not sa) or (key == "customer" and sa and "customer" not in low):
-        kill(x, "whose history it reads")
-    elif m and not ((filt == "big" and int(m.group(1)) == 10000) or (filt == "small" and int(m.group(1)) == 100)):
-        kill(x, "the amount limit of the counted events")
+    why = misfit(low, x["fact"])
+    if why:
+        kill(x, why)
     return c
 
 
-def fill_unknown(c, hc):
-    """The LLM sometimes answers "undefined" for a phrase that IS in the table. Where the built-in parser found a
-    table feature for the very same test (same operator and value) and that feature passed the guard, use it."""
+def misfit(low, fact):
+    """Why the feature does not fit this piece of text (None if it fits). low: lower-case text about ONE feature."""
+    kind, types, key, win, inc, filt, field = F[fact]
+    no, yes = _counting(low)
+    sc, sa = "same customer" in low, "same account" in low
+    m = re.search(r"(?:⟧|payments|transfers|cash-?outs)\s+of\s+(?:at least\s+|at most\s+|no more than\s+|more than\s+|"
+                  r"less than\s+|up to\s+)?(\d+)\s+taka", low)
+    if win and no != yes and inc != yes:
+        return "whether the current event counts"
+    if (key == "account" and sc and not sa) or (key == "customer" and sa and "customer" not in low):
+        return "whose history it reads"
+    if m and not ((filt == "big" and int(m.group(1)) == 10000) or (filt == "small" and int(m.group(1)) == 100)):
+        return "the amount limit of the counted events"
+    return None
+
+
+def reconcile(c, hc, both=True):
+    """Where the LLM and the built-in parser made the very same test (same operator and value) on different facts:
+    - LLM "undefined", parser found a table feature (which passed its clause checks) -> the feature;
+    - LLM chose a table feature, parser read the phrase as a table-style feature and found NO fitting row
+      (wrong window, key, amount limit, event kinds, counting) -> undefined. The parser is exact about table rows;
+      "unknown.undefined" means the parser did not understand the phrase at all, and then the LLM is kept."""
+    sig = lambda x: json.dumps([x["op"], x.get("value")], ensure_ascii=False)
     mine = [json.loads(x) for x in _leaves(c) - _leaves(hc)]
     theirs = [json.loads(x) for x in _leaves(hc) - _leaves(c)]
-    if not mine or len(mine) != len(theirs) or not all(x["fact"].startswith("unknown.") for x in mine):
-        return
-    sig = lambda x: json.dumps([x["op"], x.get("value")], ensure_ascii=False)
-    found = {}
-    for x in theirs:
-        if x["fact"] not in F or sig(x) in found:
-            return
-        found[sig(x)] = x["fact"]
-    if {sig(x) for x in mine} != set(found) or len({sig(x) for x in mine}) != len(mine):
+    swap = {}
+    for x in mine:
+        peers = [y for y in theirs if sig(y) == sig(x)]
+        if len(peers) != 1 or sum(1 for y in mine if sig(y) == sig(x)) != 1:
+            continue
+        a, b = x["fact"], peers[0]["fact"]
+        if a.startswith("unknown.") and b in F:
+            if both:
+                swap[json.dumps(x, sort_keys=True, ensure_ascii=False)] = b
+        elif a in F and b.startswith("unknown.") and b != "unknown.undefined":
+            swap[json.dumps(x, sort_keys=True, ensure_ascii=False)] = "unknown.not_" + a[2:]  # keeps the spoken window
+    if not swap:
         return
 
     def walk(x):
         if "fact" in x:
-            if x["fact"].startswith("unknown."):
-                log(f"LLM said {x['fact']}; the table feature {found[sig(x)]} fits the text (used)")
-                x["fact"] = found[sig(x)]
-        for k in ("all", "any"):
-            for y in x.get(k, []):
+            k = json.dumps(x, sort_keys=True, ensure_ascii=False)
+            if k in swap:
+                log(f"LLM said {x['fact']}; the parser's reading {swap[k]} is used")
+                x["fact"] = swap[k]
+        for k2 in ("all", "any"):
+            for y in x.get(k2, []):
                 walk(y)
         if "not" in x:
             walk(x["not"])
@@ -903,8 +951,9 @@ def finish(text, raw, h):
         log("LLM window mismatch (text says", bad[1], "minutes):", bad[0])
         if h is not None:
             return h
+    if h is not None:
+        reconcile(res["when"], h["when"], both=sane(text, h["when"]))
     if h is not None and sane(text, h["when"]):
-        fill_unknown(res["when"], h["when"])
         said = len(re.findall(r"not the case|\bneither\b|\bunless\b|none of (?:these|the following) (?:is|are|holds?)\b",
                               text.lower()))
         if _nots(res["when"]) != said and _nots(h["when"]) == said:
