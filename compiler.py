@@ -132,7 +132,7 @@ def heuristic(text):
     cond = re.sub(r"^[\s,.;:]*(?:and\s+|but\s+|only\s+|then\s+)*(?:if|when|whenever|in case|provided that|"
                   r"as soon as|where)\b", "", cond)
     m = re.search(r"[.;]\s*([^.;]*)$", cond.rstrip(" ,.;:"))
-    if m and len(m.group(1)) < 70 and not re.search(r"\d|§", m.group(1)):
+    if m and len(m.group(1)) < 70 and not re.search(r"\d|§", m.group(1)) and not _is_leaf(m.group(1)):
         cond = cond.rstrip(" ,.;:")[:m.start()]
     cond = re.sub(r"\s+or\s+(more|less|fewer|greater|higher|lower|later|earlier|longer|older)\b", r"_or_\1", cond)
     cond = re.sub(r"missing\s+or\s+null|null\s+or\s+missing", "missing_or_null", cond)
@@ -141,6 +141,51 @@ def heuristic(text):
     cond = re.sub(r",\s*(ignoring case|which is (?:never|always) (?:true|false))", r" \1", cond)
     when = parse(cond, Q)
     return {"when": when, "then": then, "stop": stop}
+
+
+def _is_leaf(t):
+    """A short trailing fragment is kept when it is itself a condition ("the card was used online")."""
+    try:
+        return not leaf_parse(clean(t), [])["fact"].startswith("unknown.")
+    except Exception:
+        return False
+
+
+SUBJ = re.compile(r"^(?:an?|the|any|some)\s+([\w -]*?)\s*customers?\s+(.*?)\s*\b(?:sends?|makes?|does|pays?|initiates?|"
+                  r"attempts?|tries to (?:send|make|pay))\s+(.+)$", re.S)
+CMP = r"(?:more than|less than|at least|at most|no more than|no less than|over|under|above|below|exactly)?\s*-?\d+(?:\s*taka)?(?:_or_\w+)?"
+
+
+def implicit(s, Q):
+    """"a customer aged 60 or more sends a transfer by RTGS for more than 100000 Taka": one clause, several tests."""
+    m = SUBJ.match(s)
+    if not m:
+        return None
+    before, after, rest = m.groups()
+    out = []
+    seg = [v for pat, v in ENUMS["event.customer.segment"] if re.search(pat, before)]
+    if len(seg) == 1:
+        out.append({"fact": "event.customer.segment", "op": "eq", "value": seg[0]})
+    if re.search(r"\baged?\b", after):
+        out.append(leaf_parse("the customer is " + after, Q))
+    elif after.strip():
+        return None
+    found = []
+    k = re.match(r"(?:an?|the|this)\s+(?:mfs\s+)?(transfer|cash-?out|card payment|bill payment)\b", rest)
+    if k:
+        kind = [v for pat, v in ENUMS["event.type"] if re.search(pat, k.group(1))]
+        found.append((-1, {"fact": "event.type", "op": "eq", "value": kind[0]}))
+    r = re.search(r"\b(?:by|via|over|through|using|on)\s+(?:the\s+)?(rtgs|npsb|beftn|internal)\b", rest)
+    if r:
+        found.append((r.start(), {"fact": "event.rail", "op": "eq", "value": r.group(1).upper()}))
+    a = re.search(rf"\b(?:for|of|worth)\s+({CMP})", rest)
+    if a:
+        t = re.sub(r"\b(over|above)\b", "more than", re.sub(r"\b(under|below)\b", "less than", a.group(1)))
+        found.append((a.start(), leaf_parse("the amount is " + t, Q)))
+    out += [x for _, x in sorted(found, key=lambda z: z[0])]
+    if len(out) < 2 or any(x["fact"].startswith("unknown.") for x in out):
+        return None
+    return {"all": out}
 
 
 def clean(s):
@@ -252,6 +297,9 @@ def parse(s, Q):
                 return group(kind, items, Q)
             except Fail:
                 pass
+    imp = implicit(s, Q)
+    if imp:
+        return imp
     return leaf_parse(s, Q)
 
 
@@ -511,7 +559,10 @@ def _table():
 
 
 SYSTEM = f"""You compile one spoken-English bank fraud rule into exact JSON. Output ONLY one JSON object:
-{{"when": CONDITION, "then": {{"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": REASON, "freeze": bool}}, "stop": bool}}
+{{"when": CONDITION, "then": {{"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": REASON, "freeze": bool}}, "stop": bool,
+ "windows": {{F_KEYWORD: MINUTES, ...}}}}
+"windows" maps every f.* keyword you used to the number of minutes the RULE TEXT says for it (hours x 60), e.g.
+{{"f.card_txn_15m": 20}}. Copy the number from the text, NOT from the keyword name. Omit keywords whose phrase names no window.
 CONDITION := {{"fact": KEYWORD, "op": OP, "value": VALUE}} | {{"all":[CONDITION,...]}} | {{"any":[CONDITION,...]}} | {{"not": CONDITION}}
 OP := eq | neq | gt | gte | lt | lte | in | not_in | contains_any | is_missing   (is_missing has no value)
 REASON := ACCOUNT_TAKEOVER | MULE_ACTIVITY | SOCIAL_ENGINEERING_SCAM | CARD_TESTING | DORMANT_REACTIVATION | NONE
@@ -535,8 +586,18 @@ Wording conventions (always followed by the text):
   "don't check any further rules" = stop true; "keep checking the rest" = stop false.
 - Choose the ONE keyword whose meaning fits the phrase exactly: event kinds counted, the key (same account / customer / card /
   device / payee), the filter, the window in minutes, and whether the current event counts must all agree.
-- Look-alike features differ ONLY in a detail; read it from the phrase: the window in minutes, the key, and above all whether
-  the current event counts. "not counting this one" / "earlier ... before this one" -> a feature whose current event does NOT
+- Before you write any f.* keyword, read four things from the phrase and compare each with that keyword's table row:
+  (1) the window in minutes, (2) the key (same account / customer / card / device / payee), (3) which event kinds are
+  counted and any filter, (4) whether the current event counts. All four must be IDENTICAL. A window of 20 minutes is
+  NOT a window of 15 minutes. If even one differs, no keyword fits: use "unknown.<short_snake_case>".
+  Example: "the number of earlier card payments on the same card in the 20 minutes before this one" -> the table only
+  has 15 minutes for this count -> {{"fact": "unknown.card_txn_20m", "op": ..., "value": ...}}.
+  The "minutes since the latest ..." keywords (f.mins_since_*) and the "latest ..." keywords have NO window: a number
+  said with them ("120 minutes ago or less") is the VALUE to compare, never a window, and never a reason for unknown.
+- Write a condition only for what the rule states as a test. A noun that merely names the event ("sends a transfer by
+  RTGS", "a card payment of more than 5000 Taka") adds NO event.type condition; add event.type only for an
+  explicit test such as "it's a card payment" or "the event is a transfer".
+- Look-alike features differ ONLY in a detail. "not counting this one" / "earlier ... before this one" -> a feature whose current event does NOT
   count (e.g. f.payers_60m, f.out_sum_30m, f.card_max_30m); "counting this one" / "this one included" -> one whose current
   event COUNTS (e.g. f.senders_to_cp_60m, f.out_sum_30m_inc, f.card_max_120m).
 - If the phrase describes something NO keyword defines (a risk score, a count over a window the table does not have, ...),
@@ -705,6 +766,37 @@ def fix_inc(text, c):
     walk(c)
 
 
+def window_clash(wins, c):
+    """The LLM reports the minutes the text says for each feature; they must equal the feature's real window."""
+    if not isinstance(wins, dict):
+        return None
+    if "fact" in c:
+        f, w = c["fact"], wins.get(c["fact"])
+        if f in F and F[f][3] and isinstance(w, (int, float)) and not isinstance(w, bool) and w != F[f][3]:
+            return f, w
+        return None
+    for x in c.get("all", []) + c.get("any", []) + ([c["not"]] if "not" in c else []):
+        r = window_clash(wins, x)
+        if r:
+            return r
+    return None
+
+
+def _nots(c):
+    if "fact" in c:
+        return 0
+    return ("not" in c) + sum(_nots(x) for x in c.get("all", []) + c.get("any", []) + ([c["not"]] if "not" in c else []))
+
+
+def _leaves(c):
+    if "fact" in c:
+        return {json.dumps(c, sort_keys=True, ensure_ascii=False)}
+    out = set()
+    for x in c.get("all", []) + c.get("any", []) + ([c["not"]] if "not" in c else []):
+        out |= _leaves(x)
+    return out
+
+
 def finish(text, raw, h):
     """Turn one raw LLM object into a checked rule; fall back to the heuristic result h."""
     res = {"when": norm_cond(raw["when"]), "then": dict(raw.get("then") or {}), "stop": bool(raw.get("stop"))}
@@ -717,6 +809,21 @@ def finish(text, raw, h):
         t["reason"] = t.get("reason") if t.get("reason") in [b for _, b in REASONS] else "NONE"
         t["freeze"] = bool(t.get("freeze")) and t["decision"] == "DECLINE"
     fix_inc(text, res["when"])
+    bad = window_clash(raw.get("windows"), res["when"])
+    if bad:
+        log("LLM window mismatch (text says", bad[1], "minutes):", bad[0])
+        if h is not None:
+            return h
+    if h is not None and sane(text, h["when"]):
+        said = len(re.findall(r"not the case", text.lower()))
+        if _nots(res["when"]) != said and _nots(h["when"]) == said:
+            log("LLM negation count differs from the text (parser result used)")
+            return h
+        mine, theirs = _leaves(h["when"]), _leaves(res["when"])
+        extra = theirs - mine
+        if extra and mine <= theirs and all(json.loads(x)["fact"] in ("event.type", "event.amount") for x in extra):
+            log("LLM added tests the text does not state (parser result used):", sorted(extra))
+            return h
     if not sane(text, res["when"]):
         log("LLM result failed number check:", json.dumps(res["when"], ensure_ascii=False))
         if h is not None and sane(text, h["when"]):
