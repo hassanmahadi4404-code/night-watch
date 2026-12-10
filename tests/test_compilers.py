@@ -1,7 +1,8 @@
 import json, sys, time, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import compiler
-from rules_cases import CASES, norm
+from rules_cases import CASES, HARD, norm
+CASES = CASES + HARD
 hb = 0
 for i, (t, exp) in enumerate(CASES):
     try:
@@ -20,7 +21,8 @@ if compiler.KEY and "--llm" in sys.argv:
         except Exception as ex:
             print(model, "ERR", repr(ex)[:150]); continue
         for i, (raw, (t, exp)) in enumerate(zip(raws, CASES)):
-            try: got = norm(compiler.norm_cond(raw["when"]))
+            try:
+                w = compiler.norm_cond(raw["when"]); compiler.fix_inc(t, w); got = norm(w)
             except Exception as ex: got = repr(ex)
             good += got == exp
             if got != exp: print(f"[{model}] case {i+1} WRONG: {json.dumps(got, ensure_ascii=False)}")

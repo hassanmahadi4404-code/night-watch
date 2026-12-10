@@ -47,7 +47,8 @@ def decide(raw):
                 s = SESSIONS[sid] = Session(ev["config"])
                 s.payloads[1] = payload
         if creator:
-            compiled = compiler.compile_ruleset(ev["config"]["rules"])
+            rs = ev["config"]["rules"]
+            compiled = compiler.compile_ruleset(rs, lambda better: upgrade(s, rs, better))
             with s.cv:
                 s.set_rules(ev["config"]["rules"], compiled)
                 s.responses[1] = (200, dict(ACK)) if compiled is not None else err(422, "COMPILATION_FAILED")
@@ -84,7 +85,7 @@ def decide(raw):
             s.pending[seq] = ev
             drain(s)
     if ty == "RULES_UPDATE":  # compile outside the lock; it is a pure function of the text
-        ev["_compiled"] = compiler.compile_ruleset(ev["rules"])
+        ev["_compiled"] = compiler.compile_ruleset(ev["rules"], lambda better: upgrade(s, ev["rules"], better, ev))
         with s.cv:
             s.compiling.discard(seq)
             if seq < s.next_seq:  # the night was forced past us: apply late rather than never
@@ -106,6 +107,17 @@ def decide(raw):
             else:
                 s.cv.wait(deadline - now)
         return s.responses[seq]
+
+
+def upgrade(s, ruleset, better, ev=None):
+    """A late LLM compilation arrived: use it for the events that follow (stored answers never change)."""
+    if better is None:
+        return
+    with s.cv:
+        if ev is not None:
+            ev["_compiled"] = better
+        if s.ruleset is ruleset:
+            s.set_rules(ruleset, better)
 
 
 def step(s):

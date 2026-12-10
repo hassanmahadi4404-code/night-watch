@@ -18,6 +18,9 @@ the LLM rule compiler. Without it the built-in parser is used.
 | `GEMINI_API_KEY` | – | Enables the Gemini rule compiler |
 | `GEMINI_MODELS` | `gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash` | Models tried in order |
 | `COMPILE_BUDGET_S` | `6.0` | Time allowed for compiling one ruleset |
+| `LLM_CONCURRENCY` | `2` | Gemini calls allowed at once |
+| `LLM_COOLDOWN_S` | `20` | Pause after a rate-limit answer (429) |
+| `LATE_COMPILE_S` | `120` | How long to keep retrying in the background when the LLM missed the budget |
 
 ## How it works
 
@@ -40,5 +43,7 @@ the LLM rule compiler. Without it the built-in parser is used.
 python3 server.py &
 python3 replay.py ../Night_Watch_Night_0.json      # replays the practice night, compares every field
 python3 tests/test_mechanics.py                     # validation, ordering, gaps, duplicates, ledger, rush
-python3 tests/test_compilers.py --llm               # rule texts -> compiled rules, both compilers
+python3 tests/test_compilers.py --llm               # 31 rule texts -> compiled rules, both compilers
+python3 tests/test_engine.py                        # hand-computed features, window edges, operator typing
+python3 tests/test_hard.py http://127.0.0.1:8080 8  # hard pipeline night, 8 isolated nights at once
 ```

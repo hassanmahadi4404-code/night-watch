@@ -32,6 +32,10 @@ KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 MODELS = [m.strip() for m in os.environ.get(
     "GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash").split(",") if m.strip()]
 BUDGET = float(os.environ.get("COMPILE_BUDGET_S", "6.0"))
+LATE_S = float(os.environ.get("LATE_COMPILE_S", "120"))
+COOL_S = float(os.environ.get("LLM_COOLDOWN_S", "20"))
+COOL = [0.0]  # no LLM calls before this monotonic time (set after a 429)
+SEM = threading.BoundedSemaphore(int(os.environ.get("LLM_CONCURRENCY", "2")))
 POOL = ThreadPoolExecutor(max_workers=32)
 CACHE, CLOCK = {}, threading.Lock()
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
@@ -50,10 +54,11 @@ class Fail(Exception):
 
 
 # ------------------------------------------------------------------ outcome (fixed words)
-DEC_RE = re.compile(r"\b(approv\w*|declin\w*|hold(?:s|ing)?|held)\b")
+HOLD_W = r"(?:hold(?:ing)?\s+(?:it|this|that|the\s+(?:payment|event|transaction|transfer)|for\b)|(?:be|is|gets?)\s+held|held\s+for\b|on\s+hold)"
+DEC_RE = re.compile(rf"\b(approv\w*|declin\w*|{HOLD_W})")
 OUTCOME_RES = [
     r"(?:then\s+|we\s+|please\s+|it\s+(?:should|must)\s+be\s+|(?:should|must)\s+be\s+|is\s+to\s+be\s+|gets?\s+)*"
-    r"\b(?:approv\w*|declin\w*|hold(?:s|ing)?|held)\b"
+    rf"\b(?:approv\w*|declin\w*|{HOLD_W})"
     r"(?:\s+it|\s+the\s+(?:payment|event|transaction|transfer)|\s+this(?:\s+(?:one|payment|event|transaction))?)?"
     r"(?:\s+for\s+(?:the\s+)?analysts?(?:\s+to\s+(?:review|look at))?)?",
     r"(?:(?:as|for|with|citing)\s+)?(?:an?\s+|the\s+)?(?:account takeover|mule activity|social engineering scam|"
@@ -66,7 +71,7 @@ OUTCOME_RES = [
 
 
 def outcome(low):
-    decs = {m.group(1)[0] for m in DEC_RE.finditer(low)}
+    decs = {"h" if m.group(1)[0] not in "ad" else m.group(1)[0] for m in DEC_RE.finditer(low)}
     if len(decs) != 1:
         raise Fail("decision word")
     decision = {"a": "APPROVE", "d": "DECLINE", "h": "HOLD"}[decs.pop()]
@@ -148,6 +153,30 @@ def clean(s):
         s = n
 
 
+def top_split(s, conn):
+    """Split s on `conn` ("and"/"or") only where it is not inside an either…or / both…and group."""
+    stack, cuts = [], []
+    for m in re.finditer(r"\b(either|both|and|or)\b", s):
+        w = m.group(1)
+        if w in ("either", "both"):
+            stack.append([w, False])
+            continue
+        while stack and stack[-1][1]:
+            stack.pop()
+        if stack:
+            if (stack[-1][0] == "either") == (w == "or"):
+                stack[-1][1] = True
+            continue
+        if w == conn:
+            cuts.append((m.start(), m.end()))
+    out, pos = [], 0
+    for a, b in cuts:
+        out.append(s[pos:a])
+        pos = b
+    out.append(s[pos:])
+    return [x for x in out if x.strip()]
+
+
 def group(kind, parts, Q):
     """Parse parts; when a fragment fails, merge it with its neighbour and retry."""
     out, i = [], 0
@@ -209,21 +238,15 @@ def parse(s, Q):
             return group(kind, merged, Q)
         s = merged[0]
     if s.startswith("either "):
-        items = re.split(r"\s+or\s+", s[7:])
+        items = top_split(s[7:], "or")
         return group("any", items, Q) if len(items) > 1 else parse(s[7:], Q)
     if s.startswith("both "):
-        items = re.split(r"\s+and\s+", s[5:])
+        items = top_split(s[5:], "and")
         return group("all", items, Q) if len(items) > 1 else parse(s[5:], Q)
-    m = re.search(r"\s(and|or)\s+((?:either|both)\s.*)$", s, re.S)
-    if m:
-        kind = "all" if m.group(1) == "and" else "any"
-        left, right = parse(s[:m.start()], Q), parse(m.group(2), Q)
-        items = (left[kind] if kind in left and len(left) == 1 else [left]) + [right]
-        return {kind: items}
-    if m is None and NOT_RE.match(s):
+    if NOT_RE.match(s):
         return {"not": parse(NOT_RE.match(s).group(1), Q)}
-    for word, kind in ((r"\s+and\s+", "all"), (r"\s+or\s+", "any")):
-        items = re.split(word, s)
+    for word, kind in (("and", "all"), ("or", "any")):
+        items = top_split(s, word)
         if len(items) > 1:
             try:
                 return group(kind, items, Q)
@@ -271,7 +294,8 @@ ENUMS = {
     "event.entry_mode": [(r"online", "ONLINE"), (r"point of sale|\bpos\b", "POS")],
     "event.verdict": [(r"fraud", "FRAUD"), (r"legit", "LEGIT")],
     "event.type": [(r"transfer", "TRANSFER"), (r"cash-?out", "MFS_CASHOUT"), (r"card payment", "CARD_TXN"),
-                   (r"bill payment", "BILL_PAY"), (r"salary", "SALARY_CREDIT"), (r"remittance", "REMITTANCE_IN")],
+                   (r"bill payment", "BILL_PAY"), (r"salary", "SALARY_CREDIT"), (r"remittance", "REMITTANCE_IN"),
+                   (r"login", "LOGIN")],
 }
 BOOL_FACTS = ("counterparty.is_new", "counterparty.confirmed_fraud", "txn.geo_is_home", "event.success")
 
@@ -286,6 +310,9 @@ def fact_of(t, win, inc):
     def chk(name):
         return name if name in F and F[name][3] == win else "unknown." + name
 
+    if re.fullmatch(r"\s*(?:it(?:'s| is)|this is|the event is) an? (?:transfer|mfs cash-?out|card payment|bill payment|"
+                    r"login|salary credit|incoming remittance)\s*", t):
+        return "event.type"
     if has(r"first (?:paid|payment|sent)") and has(r"\bdays?\b"):
         return "counterparty.first_seen_days"
     if win is None and has(r"\bago(?:\b|_)|\bsince\b|minutes (?:have |had )?passed|minutes (?:after|earlier)"):
@@ -508,18 +535,37 @@ Wording conventions (always followed by the text):
   "don't check any further rules" = stop true; "keep checking the rest" = stop false.
 - Choose the ONE keyword whose meaning fits the phrase exactly: event kinds counted, the key (same account / customer / card /
   device / payee), the filter, the window in minutes, and whether the current event counts must all agree.
+- Look-alike features differ ONLY in a detail; read it from the phrase: the window in minutes, the key, and above all whether
+  the current event counts. "not counting this one" / "earlier ... before this one" -> a feature whose current event does NOT
+  count (e.g. f.payers_60m, f.out_sum_30m, f.card_max_30m); "counting this one" / "this one included" -> one whose current
+  event COUNTS (e.g. f.senders_to_cp_60m, f.out_sum_30m_inc, f.card_max_120m).
 - If the phrase describes something NO keyword defines (a risk score, a count over a window the table does not have, ...),
   use the fact name "unknown.<short_snake_case>". Never substitute a near match and never compute it another way.
 
 KEYWORDS
-Event fields (of the current event): {", ".join("event." + x for x in sorted(EVENT_FIELDS))}
-  (event.type values: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT (MFS cash-out),
-   CARD_TXN (card payment), BILL_PAY (bill payment), SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT;
-   rail: NPSB, BEFTN, RTGS, INTERNAL; segment: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL;
-   age_band: 18-25, 26-35, 36-45, 46-59, 60+; entry_mode: ONLINE, POS; verdict: FRAUD, LEGIT;
-   geo = where this event was made; customer.home_geo = the customer's usual city; customer.last_active_days = days since last
-   active before tonight; customer.account_age_days = days since the account was opened; customer.avg_monthly_out = average
-   monthly outgoing Taka; method = how the password was reset; source = who paid the salary)
+Event fields (read from the current event; a field the event lacks is missing):
+event.type: the kind of event. "it's a card payment" = event.type eq "CARD_TXN". Values: LOGIN, DEVICE_CHANGE, SIM_SWAP,
+  PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT (MFS cash-out), CARD_TXN (card payment), BILL_PAY (bill payment),
+  SALARY_CREDIT, REMITTANCE_IN (incoming remittance), ANALYST_VERDICT
+event.amount: the amount in whole Taka | event.account_id: the customer's own account | event.customer.id: the customer
+event.customer.segment: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL
+event.customer.age_band: 18-25, 26-35, 36-45, 46-59, 60+
+event.customer.account_age_days: days since the customer's account was opened
+event.customer.last_active_days: days since the customer was last active before tonight
+event.customer.avg_monthly_out: the customer's average monthly outgoing amount in Taka
+event.customer.home_geo: the customer's usual city or district | event.geo: where this event was made
+event.device_id: the device used | event.rail: the transfer rail: NPSB, BEFTN, RTGS, INTERNAL
+event.memo: free text the customer wrote on this transfer or MFS cash-out
+event.counterparty.account_id / .bank / .name: the PAYEE of this transfer (its account, bank, name)
+event.counterparty.first_seen: the date this customer first paid this payee, or null
+event.agent_id: the MFS agent | event.card_id: the card used | event.merchant.id: the merchant
+event.merchant.category: what the merchant sells | event.merchant.country: the merchant's country
+event.entry_mode: how the card was used: ONLINE, POS | event.biller_category: what kind of bill
+event.source: who paid the salary | event.source_country: where the remittance came from
+event.success: whether the login worked | event.old_device_id / event.new_device_id: devices before/after a device change
+event.method: how the password was reset (e.g. SMS_OTP, CALL_CENTER) - only on a password reset event
+event.beneficiary.account_id / .bank / .name: the payee SAVED by a beneficiary-add event (never the payee of a transfer)
+event.ref_seq, event.verdict (FRAUD, LEGIT): analyst verdict events
 Built-in facts:
 account.balance: what the customer could still spend from the account just before this event (integer)
 txn.hour: hour on a Dhaka clock when the event happened, 0-23
@@ -561,11 +607,13 @@ def llm_call(model, texts, deadline):
 
 
 def llm(texts, deadline):
-    """Try each configured model in turn until one answers before the deadline."""
+    """Cycle through the configured models until one answers before the deadline.
+    A rate-limit answer (429) pauses all LLM use for a while instead of hammering the API."""
     last = None
-    for model in MODELS:
-        if time.monotonic() >= deadline - 0.3:
+    for i in range(2 * len(MODELS)):
+        if time.monotonic() >= deadline - 0.4 or time.monotonic() < COOL[0]:
             break
+        model = MODELS[i % len(MODELS)]
         try:
             t0 = time.monotonic()
             res, usage = llm_call(model, texts, deadline)
@@ -573,8 +621,12 @@ def llm(texts, deadline):
             return res
         except Exception as ex:
             last = ex
-            log(f"{model} failed: {repr(ex)[:160]}")
-    raise last or Fail("no time for LLM")
+            log(f"{model} failed: {repr(ex)[:120]}")
+            if getattr(ex, "code", None) == 429:
+                COOL[0] = time.monotonic() + COOL_S
+                break
+            time.sleep(0.3)
+    raise last or Fail("LLM paused or out of time")
 
 
 def norm_cond(c, depth=0):
@@ -627,6 +679,32 @@ def sane(text, when):
     return spoken <= have
 
 
+PAIRS = {"f.payers_60m": "f.senders_to_cp_60m", "f.out_sum_30m": "f.out_sum_30m_inc"}
+PAIRS.update({v: k for k, v in list(PAIRS.items())})
+
+
+def fix_inc(text, c):
+    low = text.lower()
+    no = bool(re.search(r"not counting|not including|excluding|without counting|does not count|doesn't count", low))
+    yes = bool(re.search(r"(?<!not )(?:counting|including) this|this (?:one|event|payment|transfer),? (?:included|too|as well|also)|"
+                         r"with this (?:one|event) included|this one also counts", low))
+    if no == yes:
+        return
+
+    def walk(x):
+        if "fact" in x:
+            f = x["fact"]
+            if f in PAIRS and F[f][4] != yes:
+                log(f"look-alike repair: {f} -> {PAIRS[f]}")
+                x["fact"] = PAIRS[f]
+        for k in ("all", "any"):
+            for y in x.get(k, []):
+                walk(y)
+        if "not" in x:
+            walk(x["not"])
+    walk(c)
+
+
 def finish(text, raw, h):
     """Turn one raw LLM object into a checked rule; fall back to the heuristic result h."""
     res = {"when": norm_cond(raw["when"]), "then": dict(raw.get("then") or {}), "stop": bool(raw.get("stop"))}
@@ -638,6 +716,7 @@ def finish(text, raw, h):
             raise Fail("bad decision")
         t["reason"] = t.get("reason") if t.get("reason") in [b for _, b in REASONS] else "NONE"
         t["freeze"] = bool(t.get("freeze")) and t["decision"] == "DECLINE"
+    fix_inc(text, res["when"])
     if not sane(text, res["when"]):
         log("LLM result failed number check:", json.dumps(res["when"], ensure_ascii=False))
         if h is not None and sane(text, h["when"]):
@@ -648,53 +727,93 @@ def finish(text, raw, h):
     return res
 
 
-def compile_ruleset(ruleset):
-    """Returns {rule_id: compiled rule}; a rule that cannot be compiled is left out. None if nothing usable."""
+def _llm_into_cache(todo, heur, deadline):
+    """Ask the LLM for every text in todo; cache the checked results. Returns the texts still unresolved."""
+    if not SEM.acquire(timeout=max(0.0, deadline - time.monotonic() - 1.5)):
+        return todo
+    try:
+        with CLOCK:  # another night may have compiled the same text meanwhile
+            todo = [t for t in todo if t not in CACHE]
+        if not todo or time.monotonic() < COOL[0]:
+            return todo
+        return _llm_calls(todo, heur, deadline)
+    finally:
+        SEM.release()
+
+
+def _llm_calls(todo, heur, deadline):
+    parts = [todo[i:i + 5] for i in range(0, len(todo), 5)]
+    futs = [(p, POOL.submit(llm, p, deadline)) for p in parts]
+    left = []
+    for p, f in futs:
+        try:
+            raws = f.result()
+        except Exception as ex:
+            log("LLM unavailable for", len(p), "rule(s):", repr(ex)[:120])
+            left += p
+            continue
+        for t, raw in zip(p, raws):
+            try:
+                c = finish(t, raw, heur.get(t))
+                with CLOCK:
+                    CACHE[t] = c
+            except Exception as ex:
+                log("LLM rule unusable:", repr(ex)[:120])
+                left.append(t)
+    return left
+
+
+def _build(rules, texts, heur):
+    out = {}
+    for r, t in zip(rules, texts):
+        with CLOCK:
+            c = CACHE.get(t)
+        c = c or heur.get(t)
+        if c is None:
+            log("RULE DROPPED (could not compile):", r.get("id"), "|", t[:120])
+            continue
+        out[r["id"]] = {"id": r["id"], "when": c["when"], "then": c["then"], "stop": c["stop"]}
+    return None if (rules and not out) else out
+
+
+def _late(rules, texts, heur, left, on_late):
+    """The LLM missed the request budget: keep trying in the background, then hand over better rules."""
+    end = time.monotonic() + LATE_S
+    while left and time.monotonic() < end:
+        time.sleep(max(2.0, COOL[0] - time.monotonic()))
+        left = _llm_into_cache(left, heur, min(end, time.monotonic() + 20))
+    if not left:
+        log("late LLM result ready; upgrading", len(rules), "rule(s)")
+        try:
+            on_late(_build(rules, texts, heur))
+        except Exception as ex:
+            log("late upgrade failed", repr(ex))
+
+
+def compile_ruleset(ruleset, on_late=None):
+    """Returns {rule_id: compiled rule}; a rule that cannot be compiled is left out. None if nothing usable.
+    If the LLM could not answer in time, the built-in parser's rules are returned now and on_late(better)
+    is called later, once the LLM has answered."""
     try:
         rules = [r for r in (ruleset.get("rules") or []) if isinstance(r, dict) and r.get("enabled")]
         deadline = time.monotonic() + BUDGET
         texts = [str(r.get("text", "")) for r in rules]
-        done, heur = {}, {}
         with CLOCK:
-            for t in texts:
-                if t in CACHE:
-                    done[t] = CACHE[t]
-        todo = [t for t in dict.fromkeys(texts) if t not in done]
+            todo = [t for t in dict.fromkeys(texts) if t not in CACHE]
+        heur = {}
         for t in todo:
             try:
                 heur[t] = heuristic(t)
             except Exception as ex:
-                heur[t] = None
-                log("heuristic failed:", repr(ex)[:120], "|", t[:100])
-        if todo and KEY:
-            try:
-                parts = [todo[i:i + 5] for i in range(0, len(todo), 5)]
-                raws = [x for f in [POOL.submit(llm, p, deadline) for p in parts] for x in f.result()]
-                for t, raw in zip(todo, raws):
-                    try:
-                        done[t] = finish(t, raw, heur[t])
-                        with CLOCK:
-                            CACHE[t] = done[t]
-                    except Exception as ex:
-                        log("LLM rule unusable:", repr(ex)[:120])
-            except Exception as ex:
-                log("LLM unavailable, using built-in parser:", repr(ex)[:160])
-        for t in todo:
-            if t not in done and heur[t] is not None:
-                done[t] = heur[t]
-                if not KEY:
-                    with CLOCK:
-                        CACHE[t] = heur[t]
-        out = {}
-        for r, t in zip(rules, texts):
-            c = done.get(t)
-            if c is None:
-                log("RULE DROPPED (could not compile):", r.get("id"), "|", t[:120])
-                continue
-            out[r["id"]] = {"id": r["id"], "when": c["when"], "then": c["then"], "stop": c["stop"]}
-        if rules and not out:
-            return None
-        return out
+                log("built-in parser failed:", repr(ex)[:120], "|", t[:100])
+        if not KEY:
+            with CLOCK:
+                CACHE.update(heur)
+        elif todo:
+            left = _llm_into_cache(todo, heur, deadline)
+            if left and on_late is not None:
+                threading.Thread(target=_late, args=(rules, texts, heur, left, on_late), daemon=True).start()
+        return _build(rules, texts, heur)
     except Exception as ex:
         log("ruleset error", repr(ex))
         return None

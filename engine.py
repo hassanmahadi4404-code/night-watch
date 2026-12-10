@@ -243,13 +243,14 @@ class Session:
         self.cap = config["hold_capacity_per_hour"]
         self.gap = config["gap_timeout_ms"] / 1000.0
         self.default = {"decision": "APPROVE", "reason": "NONE"}
-        self.rules, self.fact_names = [], []
+        self.rules, self.fact_names, self.ruleset = [], [], None
         self.frozen, self.fraud = set(), set()
         self.holds_used, self.open_holds = {}, {}
         self.hist, self.by_seq = [], {}
 
     def set_rules(self, ruleset, compiled):
         """compiled: {rule_id: compiled rule}; None means compilation failed (no rules)."""
+        self.ruleset = ruleset
         d = ruleset.get("default") or {}
         self.default = {"decision": d.get("decision", "APPROVE"), "reason": d.get("reason", "NONE")}
         rules = []
