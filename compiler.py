@@ -1,0 +1,709 @@
+"""Turns the desk's spoken English rules into exact compiled rules.
+
+Two compilers work together:
+  * heuristic(): a deterministic parser built on the published wording conventions;
+  * llm(): Gemini, given the full rule language + keyword table (used when GEMINI_API_KEY is set).
+The LLM result is preferred when it passes sanity checks; the fixed outcome words are always
+read deterministically. If the LLM is unavailable or too slow, the heuristic result is used.
+"""
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+from engine import F, BUILTINS, EVENT_FIELDS, known
+
+def _dotenv():
+    """Local convenience: read KEY=VALUE lines from a .env file next to this module (never committed)."""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8"):
+            k, sep, v = line.strip().partition("=")
+            if sep and k and not k.startswith("#"):
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+_dotenv()
+KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+MODELS = [m.strip() for m in os.environ.get(
+    "GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash").split(",") if m.strip()]
+BUDGET = float(os.environ.get("COMPILE_BUDGET_S", "6.0"))
+POOL = ThreadPoolExecutor(max_workers=32)
+CACHE, CLOCK = {}, threading.Lock()
+OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
+DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
+REASONS = [("account takeover", "ACCOUNT_TAKEOVER"), ("mule activity", "MULE_ACTIVITY"),
+           ("social engineering scam", "SOCIAL_ENGINEERING_SCAM"), ("card testing", "CARD_TESTING"),
+           ("dormant reactivation", "DORMANT_REACTIVATION"), ("no fraud reason", "NONE")]
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), "[compiler]", *a, file=sys.stderr, flush=True)
+
+
+class Fail(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ outcome (fixed words)
+DEC_RE = re.compile(r"\b(approv\w*|declin\w*|hold(?:s|ing)?|held)\b")
+OUTCOME_RES = [
+    r"(?:then\s+|we\s+|please\s+|it\s+(?:should|must)\s+be\s+|(?:should|must)\s+be\s+|is\s+to\s+be\s+|gets?\s+)*"
+    r"\b(?:approv\w*|declin\w*|hold(?:s|ing)?|held)\b"
+    r"(?:\s+it|\s+the\s+(?:payment|event|transaction|transfer)|\s+this(?:\s+(?:one|payment|event|transaction))?)?"
+    r"(?:\s+for\s+(?:the\s+)?analysts?(?:\s+to\s+(?:review|look at))?)?",
+    r"(?:(?:as|for|with|citing)\s+)?(?:an?\s+|the\s+)?(?:account takeover|mule activity|social engineering scam|"
+    r"card testing|dormant reactivation|no fraud reason)",
+    r"(?:and\s+|also\s+)*freez\w*\s+(?:the|that|this|their)\s+account",
+    r"the\s+account\s+(?:is|gets|should\s+be|must\s+be)\s+frozen",
+    r"(?:and\s+|then\s+|please\s+)*(?:do\s+not|don't|never)\s+check\s+any\s+further\s+rules?",
+    r"(?:and\s+|then\s+|please\s+)*keep\s+checking\s+the\s+rest(?:\s+of\s+(?:the\s+rules|them))?",
+]
+
+
+def outcome(low):
+    decs = {m.group(1)[0] for m in DEC_RE.finditer(low)}
+    if len(decs) != 1:
+        raise Fail("decision word")
+    decision = {"a": "APPROVE", "d": "DECLINE", "h": "HOLD"}[decs.pop()]
+    reasons = [code for phrase, code in REASONS if phrase in low]
+    if len(reasons) != 1:
+        raise Fail("reason phrase")
+    freeze = bool(re.search(r"\bfreez\w*|\bfrozen\b", low))
+    stop_t = bool(re.search(r"further rules?", low))
+    stop_f = bool(re.search(r"keep checking|checking the rest|check the rest", low))
+    if stop_t == stop_f:
+        raise Fail("stop phrase")
+    then = {"decision": decision, "reason": reasons[0]}
+    if decision == "DECLINE":
+        then["freeze"] = freeze
+    return then, stop_t
+
+
+# ------------------------------------------------------------------ heuristic parser
+QRE = re.compile(r'"([^"]*)"')
+KIND = r"(?:an?\s+)?(?:transfers?|mfs\s+cash-?outs?|cash-?outs?|card\s+payments?|bill\s+payments?|log-?ins?)"
+SEP = r"\s*(?:,\s*(?:or\s+|and\s+)?|\s+or\s+|\s+and\s+)\s*"
+KLIST = re.compile(rf"\(?\s*({KIND}(?:{SEP}{KIND})+)\s*\)?")
+VAL = r"(?:§q\d+§|-?\d+\b|\btrue\b|\bfalse\b|\bnull\b)"
+VLIST = re.compile(rf"{VAL}(?:{SEP}{VAL})+")
+FILLER = re.compile(r"^(?:and\s+|or\s+|but\s+|also\s+|plus\s+|then\s+|in addition,?\s+|additionally,?\s+|"
+                    r"on top of (?:both of |all of |each of )?(?:those|that|these|this),?\s+|finally,?\s+)+")
+NOT_RE = re.compile(r"^it(?:'s| is) not the case that\s+(.*)$", re.S)
+
+
+def _kcode(m):
+    t = m.group(1)
+    code = ""
+    for pat, c in ((r"transfer", "t"), (r"cash-?out", "m"), (r"card", "c"), (r"bill", "b"), (r"log-?in", "l")):
+        if re.search(pat, t):
+            code += c
+    return f" ⟦k:{code}⟧ "
+
+
+def heuristic(text):
+    text = text.replace("’", "'").replace("“", '"').replace("”", '"')
+    Q = []
+
+    def rep(m):
+        Q.append(m.group(1))
+        return f" §q{len(Q) - 1}§ "
+
+    low = QRE.sub(rep, text).lower()
+    then, stop = outcome(low)
+    s = low
+    for pat in OUTCOME_RES:
+        s = re.sub(pat, " ⟂ ", s)
+    chunks = [c for c in s.split("⟂")]
+    ci = max(range(len(chunks)), key=lambda i: len(chunks[i].strip(" ,.;:")))
+    cond = chunks[ci]
+    if cond.lstrip(" ,").startswith(":"):
+        pre = " ".join(chunks[:ci])
+        cond = ("any of these" if re.search(r"\bany\b|\beither\b|at least one", pre) else "all of these") + cond.lstrip(" ,")
+    cond = re.sub(r"^[\s,.;:]*(?:and\s+|but\s+|only\s+|then\s+)*(?:if|when|whenever|in case|provided that|"
+                  r"as soon as|where)\b", "", cond)
+    m = re.search(r"[.;]\s*([^.;]*)$", cond.rstrip(" ,.;:"))
+    if m and len(m.group(1)) < 70 and not re.search(r"\d|§", m.group(1)):
+        cond = cond.rstrip(" ,.;:")[:m.start()]
+    cond = re.sub(r"\s+or\s+(more|less|fewer|greater|higher|lower|later|earlier|longer|older)\b", r"_or_\1", cond)
+    cond = re.sub(r"missing\s+or\s+null|null\s+or\s+missing", "missing_or_null", cond)
+    cond = KLIST.sub(_kcode, cond)
+    cond = VLIST.sub(lambda m: " ⟦l:" + "|".join(re.findall(VAL, m.group(0))) + "⟧ ", cond)
+    cond = re.sub(r",\s*(ignoring case|which is (?:never|always) (?:true|false))", r" \1", cond)
+    when = parse(cond, Q)
+    return {"when": when, "then": then, "stop": stop}
+
+
+def clean(s):
+    s = s.strip(" ,.;:\n\t")
+    while True:
+        n = re.sub(r"[\s,.;:]*\b(?:and|then|or)$", "", s).strip(" ,.;:\n\t")
+        n = FILLER.sub("", n)
+        if n == s:
+            return s
+        s = n
+
+
+def group(kind, parts, Q):
+    """Parse parts; when a fragment fails, merge it with its neighbour and retry."""
+    out, i = [], 0
+    while i < len(parts):
+        cur, j = parts[i], i
+        while True:
+            try:
+                out.append(parse(cur, Q) if j == i else leaf_parse(clean(cur), Q))
+                break
+            except (Fail, RecursionError):
+                j += 1
+                if j >= len(parts):
+                    raise Fail("group")
+                cur = cur + " , " + parts[j]
+        i = j + 1
+    if len(out) == 1:
+        return out[0]
+    return {kind: out}
+
+
+def parse(s, Q):
+    s = clean(s)
+    if not s:
+        raise Fail("empty")
+    if re.match(r"^(?:all|every one|each)\s+of an empty list of conditions", s):
+        return {"all": []}
+    if re.match(r"^(?:any(?: one)?|at least one|one)\s+of an empty list of conditions", s):
+        return {"any": []}
+    intro = re.match(r"^([^:§⟦\d]{0,80}):\s*(.+)$", s, re.S)
+    m = NOT_RE.match(s)
+    if m:
+        inner = m.group(1)
+        i2 = re.match(r"^([^:§⟦\d]{0,80}):\s*(.+)$", inner, re.S)
+        if (i2 and not re.match(rf"^(?:{VAL}|⟦l)", i2.group(2))) or not re.search(r"[,;]", inner):
+            return {"not": parse(inner, Q)}
+    elif intro and not re.match(rf"^(?:{VAL}|⟦l)", intro.group(2)):
+        kind = "any" if re.search(r"\bany\b|at least one|\beither\b|\bone of\b", intro.group(1)) else "all"
+        items = re.split(r"\s*;\s*", intro.group(2)) if ";" in intro.group(2) else \
+            re.split(r"\s*,\s*", intro.group(2))
+        items = [x for x in items if x.strip()]
+        if len(items) == 1:
+            items = re.split(r"\s+or\s+" if kind == "any" else r"\s+and\s+", items[0])
+        return group(kind, items, Q)
+    parts = [p for p in re.split(r"\s*[;,]\s*", s) if p.strip()]
+    if len(parts) > 1:
+        kind = "any" if any(re.match(r"^or\b", p) for p in parts[1:]) else "all"
+        merged = []
+        for p in parts:
+            p = clean(p)
+            if merged and re.match(r"^(?:not counting|counting|including|excluding|with this|this one|this event|"
+                                   r"the current|is\b|are\b|was\b|were\b|equals?\b|comes? to|reaches|totals?\b)", p):
+                merged[-1] += " " + p
+            elif merged and re.match(r"^(either|both)\b", merged[-1]) and not re.search(
+                    r"\s(or|and)\s", merged[-1]):
+                merged[-1] += (" or " if merged[-1].startswith("either") else " and ") + p
+            else:
+                merged.append(p)
+        if len(merged) > 1:
+            return group(kind, merged, Q)
+        s = merged[0]
+    if s.startswith("either "):
+        items = re.split(r"\s+or\s+", s[7:])
+        return group("any", items, Q) if len(items) > 1 else parse(s[7:], Q)
+    if s.startswith("both "):
+        items = re.split(r"\s+and\s+", s[5:])
+        return group("all", items, Q) if len(items) > 1 else parse(s[5:], Q)
+    m = re.search(r"\s(and|or)\s+((?:either|both)\s.*)$", s, re.S)
+    if m:
+        kind = "all" if m.group(1) == "and" else "any"
+        left, right = parse(s[:m.start()], Q), parse(m.group(2), Q)
+        items = (left[kind] if kind in left and len(left) == 1 else [left]) + [right]
+        return {kind: items}
+    if m is None and NOT_RE.match(s):
+        return {"not": parse(NOT_RE.match(s).group(1), Q)}
+    for word, kind in ((r"\s+and\s+", "all"), (r"\s+or\s+", "any")):
+        items = re.split(word, s)
+        if len(items) > 1:
+            try:
+                return group(kind, items, Q)
+            except Fail:
+                pass
+    return leaf_parse(s, Q)
+
+
+def _val(tok, Q):
+    tok = tok.strip()
+    m = re.match(r"§q(\d+)§", tok)
+    if m:
+        return Q[int(m.group(1))]
+    if tok in ("true", "false"):
+        return tok == "true"
+    if tok == "null":
+        return None
+    return int(tok)
+
+
+def _list_after(t, pos, Q):
+    rest = t[pos:]
+    m = re.search(rf"⟦l:([^⟧]*)⟧|({VAL})", rest)
+    if not m:
+        raise Fail("list")
+    if m.group(1) is not None:
+        return [_val(x, Q) for x in m.group(1).split("|")]
+    return [_val(m.group(2), Q)]
+
+
+def _value_after(rest, Q):
+    m = re.search(r"the number\s+(-?\d+)", rest)
+    m2 = re.search(rf"{VAL}", rest)
+    if m and (not m2 or m.start() <= m2.start()):
+        return int(m.group(1))
+    if not m2:
+        raise Fail("value")
+    return _val(m2.group(0), Q)
+
+
+ENUMS = {
+    "event.rail": [(r"\brtgs\b", "RTGS"), (r"\bnpsb\b", "NPSB"), (r"\bbeftn\b", "BEFTN"), (r"\binternal", "INTERNAL")],
+    "event.customer.segment": [(r"elderly", "ELDERLY"), (r"student", "STUDENT"), (r"salaried", "SALARIED"),
+                               (r"business", "BUSINESS"), (r"expat", "EXPAT_FAMILY"), (r"general", "GENERAL")],
+    "event.entry_mode": [(r"online", "ONLINE"), (r"point of sale|\bpos\b", "POS")],
+    "event.verdict": [(r"fraud", "FRAUD"), (r"legit", "LEGIT")],
+    "event.type": [(r"transfer", "TRANSFER"), (r"cash-?out", "MFS_CASHOUT"), (r"card payment", "CARD_TXN"),
+                   (r"bill payment", "BILL_PAY"), (r"salary", "SALARY_CREDIT"), (r"remittance", "REMITTANCE_IN")],
+}
+BOOL_FACTS = ("counterparty.is_new", "counterparty.confirmed_fraud", "txn.geo_is_home", "event.success")
+
+
+def fact_of(t, win, inc):
+    k = set("".join(re.findall(r"⟦k:(\w+)⟧", t)))
+    has = lambda p: re.search(p, t) is not None
+    four = k >= set("tmcb") or has(r"outgoing")
+    failed = has(r"fail|unsuccessful")
+    login = has(r"log(?:ged|s|ging)?[ -]?in|login|sign[- ]?in")
+
+    def chk(name):
+        return name if name in F and F[name][3] == win else "unknown." + name
+
+    if has(r"first (?:paid|payment|sent)") and has(r"\bdays?\b"):
+        return "counterparty.first_seen_days"
+    if win is None and has(r"\bago(?:\b|_)|\bsince\b|minutes (?:have |had )?passed|minutes (?:after|earlier)"):
+        if has(r"\bsim\b"):
+            return "f.mins_since_sim_swap"
+        if has(r"beneficiar|added|saved"):
+            return "counterparty.mins_since_beneficiary_add"
+        if has(r"device"):
+            return "f.mins_since_device_change"
+        if has(r"password|reset"):
+            return "f.mins_since_reset"
+        if login:
+            return "f.mins_since_fail" if failed else "f.mins_since_login"
+        if four or has(r"payment|paid|sent|money"):
+            return "f.mins_since_out"
+    if win is not None:
+        m = re.search(r"(?:different|distinct|unique|separate)\s+(\w+)", t)
+        if m:
+            noun = m.group(1)
+            if "agent" in noun:
+                return chk("f.agents_90m")
+            if "device" in noun:
+                return chk("f.devices_60m")
+            if re.match(r"customer|people|person|user", noun):
+                return chk("f.dev_people_60m")
+            return chk({30: "f.cp_senders_30m", 15: "f.senders_15m"}.get(
+                win, "f.senders_to_cp_60m" if inc else "f.payers_60m"))
+        if has(r"total|\bsum\b|combined|altogether|added up|adds? up|in all\b"):
+            if "l" in k:
+                return chk("f.cust_amt_60m")
+            if has(r"never (?:been )?paid|not paid before|new payee|first[- ]time|first seen"):
+                return chk("f.out_new_sum_90m")
+            if four:
+                return "f.out_sum_30m_inc" if (inc and win == 30) else chk(f"f.out_sum_{win}m")
+            return "unknown.sum"
+        if has(r"largest|biggest|highest|maximum|\bmax\b|greatest"):
+            if has(r"card"):
+                return chk("f.card_max_120m" if win == 120 else "f.card_max_30m")
+            if has(r"cash-?out"):
+                return chk("f.cash_max_45m")
+            return chk("f.tr_max_60m")
+        if failed and login:
+            if has(r"device"):
+                return chk("f.dev_fail_30m")
+            return chk("f.failed_25m" if win == 25 else f"f.failed_logins_{win}m")
+        if has(r"10000") and has(r"device"):
+            return chk("f.dev_big_60m")
+        if four:
+            return chk("f.out_cnt_60m" if win == 60 else f"f.out_count_{win}m")
+        if has(r"\bbill"):
+            return chk("f.bills_20m")
+        if has(r"card"):
+            if has(r"\b100\b"):
+                return chk("f.small_card_10m")
+            return chk({30: "f.card_30m", 5: "f.card_cnt_5m", 10: "f.card_count_10m"}.get(win, "f.card_txn_15m"))
+        if has(r"cash-?out"):
+            return chk("f.cash_count_60m" if win == 60 else "f.cashouts_10m")
+        return "unknown.window"
+    if has(r"\blast\b|latest|most recent|previous|preceding"):
+        if has(r"memo|note"):
+            return "f.last_out_memo" if ("m" in k or has(r"cash-?out|outgoing")) else "f.last_memo"
+        if has(r"reset"):
+            return "f.last_reset_method"
+        if has(r"device"):
+            return "f.new_device"
+    table = [
+        (r"balance|still spend|available", "account.balance"),
+        (r"\bhour\b|o'clock", "txn.hour"),
+        (r"percent|%|per cent", "txn.amount_pct_of_monthly_avg"),
+        (r"confirmed|known fraudster", "counterparty.confirmed_fraud"),
+        (r"never (?:been )?paid|not paid before|new payee|payee is new|first time", "counterparty.is_new"),
+        (r"first (?:paid|seen)", "event.counterparty.first_seen"),
+        (r"memo|\bnote\b", "event.memo"),
+        (r"\brail\b|\brtgs\b|\bnpsb\b|\bbeftn\b", "event.rail"),
+        (r"segment|elderly|student|salaried|expat", "event.customer.segment"),
+        (r"\baged?\b|age band", "event.customer.age_band"),
+        (r"account.{0,30}(?:opened|\bage\b|\bold\b)|days old", "event.customer.account_age_days"),
+        (r"last active|inactive|dormant|idle", "event.customer.last_active_days"),
+        (r"monthly", "event.customer.avg_monthly_out"),
+        (r"\bhome\b", "txn.geo_is_home"),
+        (r"usual (?:city|district|place)", "event.customer.home_geo"),
+        (r"merchant.{0,30}country|country.{0,30}merchant", "event.merchant.country"),
+        (r"merchant.{0,30}(?:categor|sells|kind|type)|what the merchant", "event.merchant.category"),
+        (r"merchant", "event.merchant.id"),
+        (r"biller|kind of bill|bill categor", "event.biller_category"),
+        (r"(?:payee|counterparty|recipient).{0,20}bank", "event.counterparty.bank"),
+        (r"(?:payee|counterparty|recipient).{0,20}name", "event.counterparty.name"),
+        (r"(?:payee|counterparty|recipient).{0,20}account", "event.counterparty.account_id"),
+        (r"\bagent", "event.agent_id"),
+        (r"entry|\bonline\b|point of sale|\bpos\b", "event.entry_mode"),
+        (r"\bcard\b", "event.card_id"),
+        (r"remittance|source country", "event.source_country"),
+        (r"salary", "event.source"),
+        (r"reset.{0,30}(?:method|how|way)|method", "event.method"),
+        (r"verdict", "event.verdict"),
+        (r"old device|device before", "event.old_device_id"),
+        (r"new device|device after", "event.new_device_id"),
+        (r"device", "event.device_id"),
+        (r"log-?in.{0,20}(?:worked|succe)", "event.success"),
+        (r"event type|kind of event|type of event|it(?:'s| is) an? |this is an? ", "event.type"),
+        (r"where|\bplace\b|\bcity\b|district|location|made (?:in|from)", "event.geo"),
+        (r"amount|taka", "event.amount"),
+    ]
+    for pat, name in table:
+        if has(pat):
+            return name
+    return None
+
+
+def leaf_parse(t, Q):
+    t = " " + t + " "
+    win = None
+    m = re.search(r"(?:in|over|during|within)\s+the\s+(?:last\s+|past\s+|previous\s+)?(\d+)\s+minutes?", t)
+    if m:
+        win = int(m.group(1))
+        t = t[:m.start()] + " ⟦w⟧ " + t[m.end():]
+    inc = bool(re.search(r"(?:counting|including|count|includ\w+)\s+(?:this|the current)|"
+                         r"this (?:one|event|payment|transfer) (?:included|counts|also counts|too|as well)", t)) \
+        and not re.search(r"not (?:counting|including)|excluding|without counting|does not count", t)
+    fact = fact_of(t, win, inc)
+    if fact == "f.dev_big_60m":
+        t = re.sub(r"(?:at least\s+)?10000(?:\s+taka)?(?:_or_more)?", " ", t)
+    if fact == "f.small_card_10m":
+        t = re.sub(r"(?:at most\s+|no more than\s+)?\b100\b(?:\s+taka)?(?:_or_less)?", " ", t)
+    op = val = None
+    U = r"(?:\s*(?:taka|minutes?|times?|days?|percent|%|hours?))?(?:\s+ago)?\s*"
+    if re.search(r"missing_or_null|is missing|is absent|is null\b", t):
+        op = "is_missing"
+    elif "empty list" in t:
+        op = "contains_any" if "contain" in t else "not_in" if re.search(r"none of|not one of", t) else "in"
+        val = []
+    elif (m := re.search(r"(?:contains?|includes?|mentions?|has)\s+any\b", t)):
+        op, val = "contains_any", _list_after(t, m.end(), Q)
+    elif (m := re.search(r"none of|not (?:one|any) of", t)):
+        op, val = "not_in", _list_after(t, m.end(), Q)
+    elif (m := re.search(r"\b(?:one|any) of\b", t)):
+        op, val = "in", _list_after(t, m.end(), Q)
+    elif (m := re.search(r"not equal to|other than|isn't equal to|differs? from|not the same as", t)):
+        op, val = "neq", _value_after(t[m.end():], Q)
+    elif fact == "event.customer.age_band":
+        m = re.search(r"(\d\d)\s*(?:-|–|to|and)\s*(\d\d)", t)
+        if m:
+            op, val = "eq", f"{m.group(1)}-{m.group(2)}"
+        elif re.search(r"(?<!\d)60(?!\d)", t):
+            op, val = "eq", "60+"
+        elif (m := re.search(r"§q(\d+)§", t)):
+            op, val = "eq", Q[int(m.group(1))]
+    elif (m := re.search(rf"(-?\d+){U}_or_(?:more|greater|higher|later|longer|older)", t)) or \
+            (m := re.search(r"(?:at least|no less than|not less than|a minimum of)\s+(-?\d+)", t)):
+        op, val = "gte", int(m.group(1))
+    elif (m := re.search(rf"(-?\d+){U}_or_(?:less|fewer|lower|earlier)", t)) or \
+            (m := re.search(r"(?:no more than|not more than|at most|a maximum of)\s+(-?\d+)", t)):
+        op, val = "lte", int(m.group(1))
+    elif (m := re.search(r"(?:more|greater|higher|larger|bigger|longer) than\s+(-?\d+)|exceeds\s+(-?\d+)", t)):
+        op, val = "gt", int(m.group(1) or m.group(2))
+    elif (m := re.search(r"(?:less|fewer|lower|smaller|shorter) than\s+(-?\d+)", t)):
+        op, val = "lt", int(m.group(1))
+    elif re.search(r"_or_(?:more|less|fewer)", t) and len(re.findall(r"(?<![\w§])-?\d+\b", t)) == 1:
+        op = "gte" if "_or_more" in t else "lte"
+        val = int(re.search(r"(?<![\w§])-?\d+\b", t).group(0))
+    elif (m := re.search(r"equals?(?: to)?|exactly|\bis\b|\bare\b|\bwas\b|\bof\b", t)) and \
+            re.search(rf"the number\s+-?\d+|{VAL}", t[m.end():]):
+        op, val = "eq", _value_after(t[m.end():], Q)
+    if op is None and fact in ENUMS:
+        hits = [v for pat, v in ENUMS[fact] if re.search(pat, t)]
+        if len(hits) == 1:
+            op, val = "eq", hits[0]
+    if op is None and fact in BOOL_FACTS:
+        op, val = "eq", not re.search(r"\bfalse\b|\bfailed\b", t)
+    if fact == "txn.geo_is_home" and isinstance(val, str):
+        fact = "event.customer.home_geo"
+    if op is None:
+        raise Fail("no operator: " + t.strip()[:60])
+    if fact is None:
+        fact = "unknown.undefined"
+    leaf = {"fact": fact, "op": op}
+    if op != "is_missing":
+        leaf["value"] = val
+    return leaf
+
+
+# ------------------------------------------------------------------ LLM compiler (Gemini)
+def _table():
+    kinds = {"count": "Number of", "distinct": "Number of different values of event.{f} among",
+             "sum": "Sum of event.amount over", "max": "Largest event.amount among",
+             "last": "event.{f} of the latest", "since": "Whole minutes (floor) since the latest"}
+    filt = {None: "", "big": " with amount>=10000", "small": " with amount<=100", "fail": " with success==false",
+            "ok": " with success==true", "newcp": " whose counterparty.first_seen is missing/null"}
+    lines = []
+    for name, (kind, types, key, win, inc, fl, field) in F.items():
+        d = kinds[kind].replace("{f}", ".".join(field) if field else "")
+        w = f", in the {win} minutes before this event; current event {'COUNTS' if inc else 'does NOT count'}" \
+            if win else ""
+        lines.append(f"{name}: {d} earlier {'/'.join(types)} events{filt[fl]} of the same {key}{w}")
+    return "\n".join(lines)
+
+
+SYSTEM = f"""You compile one spoken-English bank fraud rule into exact JSON. Output ONLY one JSON object:
+{{"when": CONDITION, "then": {{"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": REASON, "freeze": bool}}, "stop": bool}}
+CONDITION := {{"fact": KEYWORD, "op": OP, "value": VALUE}} | {{"all":[CONDITION,...]}} | {{"any":[CONDITION,...]}} | {{"not": CONDITION}}
+OP := eq | neq | gt | gte | lt | lte | in | not_in | contains_any | is_missing   (is_missing has no value)
+REASON := ACCOUNT_TAKEOVER | MULE_ACTIVITY | SOCIAL_ENGINEERING_SCAM | CARD_TESTING | DORMANT_REACTIVATION | NONE
+
+Wording conventions (always followed by the text):
+- "X or more"/"at least X" = gte; "X or less"/"no more than X" = lte; "more than X" = gt; "less than X" = lt.
+- "is not equal to"/"is something other than" = neq. "it is not the case that ..." = not, over the whole group it covers.
+- "is missing or null" = is_missing. "is one of" = in; "is none of" = not_in (even for one element; keep element order).
+- "contains any of these, ignoring case: ..." = contains_any.
+- An empty list/group is said explicitly: "one of an empty list of values, which is never true" = in with [];
+  "all of an empty list of conditions are met, which is always true" = {{"all": []}}; likewise {{"any": []}}.
+- Grouping: "both ... and ...", "all of these: ...", "N things: ..." = all; "either ... or ...", "any one of these: ..." = any.
+  Preserve the nesting exactly as spoken. Do not flatten, reorder, add or drop conditions.
+- Numbers are digits exactly as in the rule (integers). Quoted text values are strings, copied exactly (case, spacing, Bangla).
+- Types: true/false are booleans, null is null. If the text names a type ("the number 1", "the string "7000""), use exactly
+  that JSON type even if it mismatches the fact. Enum values may be said in plain words: "sent by RTGS" -> event.rail eq "RTGS";
+  "elderly customers" -> event.customer.segment eq "ELDERLY"; "aged 60 or more" -> event.customer.age_band eq "60+".
+- "it's a transfer to a payee they have never paid before" = counterparty.is_new eq true.
+- Outcome words: approve/hold/decline; "as an account takeover", "as mule activity", "as a social engineering scam",
+  "as card testing", "as a dormant reactivation", "with no fraud reason" (NONE); "freeze the account" = freeze true (else false);
+  "don't check any further rules" = stop true; "keep checking the rest" = stop false.
+- Choose the ONE keyword whose meaning fits the phrase exactly: event kinds counted, the key (same account / customer / card /
+  device / payee), the filter, the window in minutes, and whether the current event counts must all agree.
+- If the phrase describes something NO keyword defines (a risk score, a count over a window the table does not have, ...),
+  use the fact name "unknown.<short_snake_case>". Never substitute a near match and never compute it another way.
+
+KEYWORDS
+Event fields (of the current event): {", ".join("event." + x for x in sorted(EVENT_FIELDS))}
+  (event.type values: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT (MFS cash-out),
+   CARD_TXN (card payment), BILL_PAY (bill payment), SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT;
+   rail: NPSB, BEFTN, RTGS, INTERNAL; segment: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL;
+   age_band: 18-25, 26-35, 36-45, 46-59, 60+; entry_mode: ONLINE, POS; verdict: FRAUD, LEGIT;
+   geo = where this event was made; customer.home_geo = the customer's usual city; customer.last_active_days = days since last
+   active before tonight; customer.account_age_days = days since the account was opened; customer.avg_monthly_out = average
+   monthly outgoing Taka; method = how the password was reset; source = who paid the salary)
+Built-in facts:
+account.balance: what the customer could still spend from the account just before this event (integer)
+txn.hour: hour on a Dhaka clock when the event happened, 0-23
+txn.geo_is_home: boolean, the event's geo is exactly the customer's home_geo
+txn.amount_pct_of_monthly_avg: integer, floor(amount*100/max(1, avg_monthly_out))
+counterparty.is_new: boolean, a transfer to a payee this customer has never paid before
+counterparty.first_seen_days: how many days ago the customer first paid this payee
+counterparty.confirmed_fraud: boolean, analysts confirmed this payee as a fraudster
+counterparty.mins_since_beneficiary_add: full minutes since this customer last added this payee as a beneficiary
+Features (computed from tonight's history; "outgoing payments" = TRANSFER/MFS_CASHOUT/CARD_TXN/BILL_PAY):
+{_table()}
+"""
+
+
+def llm_call(model, texts, deadline):
+    user = "Compile each rule text. Output ONLY a JSON array with exactly one object per rule, in the same order.\n\n" + \
+        "\n\n".join(f"Rule {i + 1} text:\n{t}" for i, t in enumerate(texts))
+    body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
+            "contents": [{"role": "user", "parts": [{"text": user}]}],
+            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
+    tc = os.environ.get("GEMINI_THINKING")
+    if tc:
+        body["generationConfig"]["thinkingConfig"] = json.loads(tc)
+    req = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": KEY})
+    with urllib.request.urlopen(req, timeout=max(0.3, deadline - time.monotonic())) as r:
+        d = json.loads(r.read())
+    out = "".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"] if not p.get("thought"))
+    out = out.strip()
+    if out.startswith("```"):
+        out = re.sub(r"^```\w*\s*|\s*```$", "", out)
+    res = json.loads(out)
+    if isinstance(res, dict):
+        res = [res]
+    if not isinstance(res, list) or len(res) != len(texts):
+        raise Fail("wrong number of rules from LLM")
+    return res, d.get("usageMetadata", {})
+
+
+def llm(texts, deadline):
+    """Try each configured model in turn until one answers before the deadline."""
+    last = None
+    for model in MODELS:
+        if time.monotonic() >= deadline - 0.3:
+            break
+        try:
+            t0 = time.monotonic()
+            res, usage = llm_call(model, texts, deadline)
+            log(f"{model}: {len(texts)} rule(s) in {time.monotonic() - t0:.1f}s")
+            return res
+        except Exception as ex:
+            last = ex
+            log(f"{model} failed: {repr(ex)[:160]}")
+    raise last or Fail("no time for LLM")
+
+
+def norm_cond(c, depth=0):
+    if not isinstance(c, dict) or depth > 12:
+        raise Fail("bad condition")
+    if "fact" in c:
+        if not isinstance(c["fact"], str) or c.get("op") not in OPS:
+            raise Fail("bad leaf")
+        leaf = {"fact": c["fact"], "op": c["op"]}
+        if c["op"] != "is_missing":
+            leaf["value"] = c.get("value")
+        return leaf
+    for k in ("all", "any"):
+        if k in c:
+            if not isinstance(c[k], list):
+                raise Fail("bad group")
+            return {k: [norm_cond(x, depth + 1) for x in c[k]]}
+    if "not" in c:
+        return {"not": norm_cond(c["not"], depth + 1)}
+    raise Fail("bad condition")
+
+
+def _numbers(c, out):
+    if "fact" in c:
+        out.update(int(x) for x in re.findall(r"\d+", c["fact"]))
+        v = c.get("value")
+        for x in (v if isinstance(v, list) else [v]):
+            if isinstance(x, int) and not isinstance(x, bool):
+                out.add(abs(x))
+            elif isinstance(x, str):
+                out.update(int(n) for n in re.findall(r"\d+", x))
+        if c["fact"] == "f.dev_big_60m":
+            out.add(10000)
+        if c["fact"] == "f.small_card_10m":
+            out.add(100)
+        if c["fact"] == "event.customer.age_band":
+            out.update((18, 25, 26, 35, 36, 45, 46, 59, 60))
+    for k in ("all", "any"):
+        for x in c.get(k, []):
+            _numbers(x, out)
+    if "not" in c:
+        _numbers(c["not"], out)
+
+
+def sane(text, when):
+    """Every number spoken in the rule must be accounted for by the compiled condition."""
+    spoken = {int(x) for x in re.findall(r"\d+", text)}
+    have = set()
+    _numbers(when, have)
+    return spoken <= have
+
+
+def finish(text, raw, h):
+    """Turn one raw LLM object into a checked rule; fall back to the heuristic result h."""
+    res = {"when": norm_cond(raw["when"]), "then": dict(raw.get("then") or {}), "stop": bool(raw.get("stop"))}
+    try:  # outcome words are fixed: trust the deterministic reading
+        res["then"], res["stop"] = outcome(QRE.sub(" ", text.replace("\u2019", "'")).lower())
+    except Fail:
+        t = res["then"]
+        if t.get("decision") not in DECISIONS:
+            raise Fail("bad decision")
+        t["reason"] = t.get("reason") if t.get("reason") in [b for _, b in REASONS] else "NONE"
+        t["freeze"] = bool(t.get("freeze")) and t["decision"] == "DECLINE"
+    if not sane(text, res["when"]):
+        log("LLM result failed number check:", json.dumps(res["when"], ensure_ascii=False))
+        if h is not None and sane(text, h["when"]):
+            return h
+    elif h is not None and h["when"] != res["when"]:
+        log("heuristic differs from LLM (LLM used). heuristic:", json.dumps(h["when"], ensure_ascii=False),
+            "| LLM:", json.dumps(res["when"], ensure_ascii=False))
+    return res
+
+
+def compile_ruleset(ruleset):
+    """Returns {rule_id: compiled rule}; a rule that cannot be compiled is left out. None if nothing usable."""
+    try:
+        rules = [r for r in (ruleset.get("rules") or []) if isinstance(r, dict) and r.get("enabled")]
+        deadline = time.monotonic() + BUDGET
+        texts = [str(r.get("text", "")) for r in rules]
+        done, heur = {}, {}
+        with CLOCK:
+            for t in texts:
+                if t in CACHE:
+                    done[t] = CACHE[t]
+        todo = [t for t in dict.fromkeys(texts) if t not in done]
+        for t in todo:
+            try:
+                heur[t] = heuristic(t)
+            except Exception as ex:
+                heur[t] = None
+                log("heuristic failed:", repr(ex)[:120], "|", t[:100])
+        if todo and KEY:
+            try:
+                parts = [todo[i:i + 5] for i in range(0, len(todo), 5)]
+                raws = [x for f in [POOL.submit(llm, p, deadline) for p in parts] for x in f.result()]
+                for t, raw in zip(todo, raws):
+                    try:
+                        done[t] = finish(t, raw, heur[t])
+                        with CLOCK:
+                            CACHE[t] = done[t]
+                    except Exception as ex:
+                        log("LLM rule unusable:", repr(ex)[:120])
+            except Exception as ex:
+                log("LLM unavailable, using built-in parser:", repr(ex)[:160])
+        for t in todo:
+            if t not in done and heur[t] is not None:
+                done[t] = heur[t]
+                if not KEY:
+                    with CLOCK:
+                        CACHE[t] = heur[t]
+        out = {}
+        for r, t in zip(rules, texts):
+            c = done.get(t)
+            if c is None:
+                log("RULE DROPPED (could not compile):", r.get("id"), "|", t[:120])
+                continue
+            out[r["id"]] = {"id": r["id"], "when": c["when"], "then": c["then"], "stop": c["stop"]}
+        if rules and not out:
+            return None
+        return out
+    except Exception as ex:
+        log("ruleset error", repr(ex))
+        return None
+
+
+if __name__ == "__main__":
+    for line in sys.stdin.read().split("\n\n"):
+        if line.strip():
+            try:
+                print(json.dumps(heuristic(line.strip()), ensure_ascii=False))
+            except Exception as ex:
+                print("FAIL", repr(ex))
